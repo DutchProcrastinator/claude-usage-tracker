@@ -40,5 +40,5 @@ Two parts:
 
 ## Current state (as of 2026-12-12)
 - Committed as `a52a368` and pushed to `origin/main`.
-- The old agy history in `data/usage.jsonl` is no longer read.
+- The old agy history `data/usage.jsonl` was deleted on 2026-12-12.
 - No scheduler yet beyond the dashboard's built-in poller (TASKS.md: set up an hourly cron or systemd timer).

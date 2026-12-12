@@ -5,7 +5,8 @@ Claude usage tracking, based on the agy tracker boilerplate.
 
 ## Immediate Next Steps
 - [ ] Set up hourly cron/systemd timer to run `tracker.py` (the dashboard poller covers this for now).
-- [ ] Decide whether to delete or archive the old agy data in `data/usage.jsonl`.
+- [x] Delete the old agy data in `data/usage.jsonl` (done 2026-12-12).
+- [ ] Incremental import of Claude Code transcripts into per-session sidecars (`transcript_stats.py`); not yet committed.
 - [ ] Add a usage stats report (peak usage, reset timing, daily trends) from `data/claude_usage.jsonl`.
 
 ## Active Bugs / Blockers
