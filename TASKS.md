@@ -5,13 +5,14 @@ Claude usage tracking, based on the agy tracker boilerplate.
 
 ## Immediate Next Steps
 - [ ] Set up hourly cron/systemd timer to run `tracker.py` (the dashboard poller covers this for now).
-- [ ] Install `systemd/claude-usage-dashboard.service` (the installed copy under `~/.config/systemd/user/` may still point at the old agy path).
 - [ ] Decide whether to delete or archive the old agy data in `data/usage.jsonl`.
+- [ ] Add a usage stats report (peak usage, reset timing, daily trends) from `data/claude_usage.jsonl`.
 
 ## Active Bugs / Blockers
 - None known. The access token expires about 7 hours after issue and is not refreshed here; the tracker reports this and exits 1.
 
 ## Recently Completed
+- [2026-12-12] Dashboard runs as a user systemd service (`~/.config/systemd/user/claude-usage-dashboard.service`); install steps added to `README.md` (commit `2989afe`).
 - [2026-12-12] Created public GPL-3.0 repo `claude-usage-tracker` and pushed the first commit.
 - [2026-12-12] Switched `tracker.py` from `agy usage --json` to the Claude OAuth usage endpoint, writing `data/claude_usage.jsonl`.
 - [2026-12-12] Updated `dashboard.py` to read Claude usage windows (5-hour, weekly, Opus, Sonnet) and poll every 120s.
