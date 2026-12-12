@@ -39,6 +39,6 @@ Two parts:
 - Read `HANDOFF.md`, `TASKS.md`, and `DECISIONS.md` before exploring.
 
 ## Current state (as of 2026-12-12)
-- Committed as `a52a368` and pushed to `origin/main`.
+- Latest commit `ba0ba8e` (usage stats panel, white window-start markers) is pushed to `origin/main`. See HANDOFF.md.
 - The old agy history `data/usage.jsonl` was deleted on 2026-12-12.
-- No scheduler yet beyond the dashboard's built-in poller (TASKS.md: set up an hourly cron or systemd timer).
+- `tracker.py` also runs every 5 minutes from a user systemd timer (unit files in `systemd/`, gitignored; setup in README.md).

@@ -23,6 +23,37 @@ The dashboard shows these as a "Claude Code Activity" panel: totals, requests an
 
 If the token has expired, the tracker exits 1 and asks you to open Claude Code once to refresh it.
 
+## Usage stats and window markers
+The Usage Stats panel shows peak usage, the average peak per window, windows seen, the next reset, and daily peaks for the five-hour and weekly windows, all from `data/claude_usage.jsonl`. Peaks come only from snapshots, so sparse sampling can understate them. The chart draws a dotted white line at each five-hour window start and a solid white line at each weekly window start.
+
+## Recording on a schedule
+The dashboard polls `tracker.py` only while it runs. To record without the dashboard, run `tracker.py` from a user timer. Create `~/.config/systemd/user/claude-usage-tracker.service`:
+```ini
+[Unit]
+Description=Log Claude usage snapshot
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /path/to/claude-usage-tracker/tracker.py
+WorkingDirectory=/path/to/claude-usage-tracker
+```
+
+and `~/.config/systemd/user/claude-usage-tracker.timer`:
+```ini
+[Unit]
+Description=Run claude-usage-tracker every 5 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+Enable it with `systemctl --user enable --now claude-usage-tracker.timer`. A failed run (expired token, rate limit) exits 1 and shows in `journalctl --user -u claude-usage-tracker.service`.
+
 ## Running as a user service (systemd)
 To keep the dashboard running in the background and start it at login, create a user unit. Replace `/path/to/claude-usage-tracker` with your clone's location.
 
