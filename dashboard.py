@@ -32,6 +32,24 @@ WINDOW_LABELS = (
 )
 
 
+# Length of each window that has reset markers; the window starts at resets_at minus this.
+WINDOW_DURATIONS = {"five_hour": timedelta(hours=5), "seven_day": timedelta(days=7)}
+
+
+def window_start(reset_iso: str, key: str) -> datetime | None:
+    """Return when the window ending at reset_iso began, or None if the timestamp is unusable.
+
+    resets_at drifts by fractions of a second between snapshots, so the result is rounded to the
+    nearest minute; otherwise one window would be counted once per snapshot.
+    """
+    try:
+        reset_dt = datetime.fromisoformat(reset_iso.replace("Z", "+00:00"))
+    except (ValueError, AttributeError):
+        return None
+    start = reset_dt - WINDOW_DURATIONS[key] + timedelta(seconds=30)
+    return start.replace(second=0, microsecond=0)
+
+
 def snapshot_groups(snap: dict) -> list[dict]:
     """Convert one Claude snapshot into the group/bucket shape the chart code uses.
 
@@ -78,7 +96,7 @@ def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
     """Extract time-series points and latest bucket metadata from snapshots."""
     series_map: dict[str, dict] = {}
     latest_cards: list[dict] = []
-    five_hour_starts: set[str] = set()
+    window_starts: dict[str, set[str]] = {key: set() for key in WINDOW_DURATIONS}
 
     for snap in snapshots:
         ts = snap.get("timestamp")
@@ -119,13 +137,9 @@ def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
                         pass
                 points.append({"t": ts, "v": pct})
                 reset_val = bucket.get("reset_time")
-                if reset_val and ("five hour" in b_name.lower() or "5h" in b_id.lower()):
-                    try:
-                        reset_dt = datetime.fromisoformat(reset_val.replace("Z", "+00:00"))
-                        five_hour_starts.add(reset_dt.isoformat())
-                        five_hour_starts.add((reset_dt - timedelta(hours=5)).isoformat())
-                    except ValueError:
-                        pass
+                start = window_start(reset_val, b_id) if reset_val and b_id in WINDOW_DURATIONS else None
+                if start is not None:
+                    window_starts[b_id].add(start.isoformat())
                 entry["_last_reset"] = reset_val
 
     now_dt = datetime.now(timezone.utc)
@@ -169,7 +183,59 @@ def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
                     }
                 )
 
-    return latest_cards, series_map, sorted(five_hour_starts)
+    return latest_cards, series_map, {key: sorted(starts) for key, starts in window_starts.items()}
+
+
+def usage_stats(snapshots: list[dict]) -> dict:
+    """Summarize peak usage, windows seen and daily peaks for the five-hour and weekly windows.
+
+    A window is identified by its start (resets_at minus its length). Its peak is the highest
+    value seen in snapshots taken during it, so sparse sampling can understate it.
+    """
+    window_peaks: dict[str, dict[str, float]] = {key: {} for key in WINDOW_DURATIONS}
+    next_reset: dict[str, str] = {}
+    daily: dict[str, dict[str, float]] = {}
+    for snap in snapshots:
+        ts = snap.get("timestamp")
+        try:
+            day = datetime.fromisoformat(ts).astimezone().date().isoformat()
+        except (ValueError, TypeError):
+            continue
+        for key in WINDOW_DURATIONS:
+            window = snap.get("usage", {}).get(key)
+            if not isinstance(window, dict):
+                continue
+            used = window.get("utilization_precise", window.get("utilization"))
+            if used is None:
+                continue
+            used = float(used)
+            day_peaks = daily.setdefault(day, {})
+            day_peaks[key] = max(used, day_peaks.get(key, 0.0))
+            reset = window.get("resets_at")
+            start = window_start(reset, key) if reset else None
+            if start is None:
+                continue
+            cycle = start.isoformat()
+            window_peaks[key][cycle] = max(used, window_peaks[key].get(cycle, 0.0))
+            next_reset[key] = reset
+
+    windows = {}
+    for key, label in WINDOW_LABELS:
+        if key not in WINDOW_DURATIONS:
+            continue
+        peaks = list(window_peaks[key].values())
+        windows[key] = {
+            "label": label,
+            "seen": len(peaks),
+            "peak": max(peaks) if peaks else None,
+            "avgPeak": sum(peaks) / len(peaks) if peaks else None,
+            "nextReset": next_reset.get(key, ""),
+        }
+    days = [
+        {"day": day, "five_hour": daily[day].get("five_hour"), "seven_day": daily[day].get("seven_day")}
+        for day in sorted(daily)
+    ]
+    return {"windows": windows, "daily": days}
 
 
 TOKEN_KEYS = ("requests", "input", "output", "cache_write", "cache_read")
@@ -465,18 +531,125 @@ ACTIVITY_JS = r"""
 """
 
 
+USAGE_HTML = """
+    <section class="chart-panel usage" style="margin-top: 24px;">
+      <div class="chart-header">
+        <strong>Usage Stats (from snapshots)</strong>
+        <span class="activity-range" id="usageRange"></span>
+      </div>
+      <div class="tiles" id="usageTiles"></div>
+      <div class="section-title">Daily peak usage (blue: 5-hour, purple: weekly)</div>
+      <canvas class="activity-chart" id="usageDailyChart" style="height: 220px;"></canvas>
+    </section>
+"""
+
+USAGE_JS = r"""
+    (function renderUsageStats() {
+      const USE = DATA.usageStats;
+      const COLORS = { five_hour: "#38bdf8", seven_day: "#a78bfa" };
+
+      function pct(v) {
+        return v == null ? "N/A" : v.toFixed(1) + "%";
+      }
+      function when(iso) {
+        return iso ? new Date(iso).toLocaleString() : "N/A";
+      }
+
+      function renderTiles() {
+        const tiles = [];
+        for (const key of ["five_hour", "seven_day"]) {
+          const s = USE.windows[key];
+          if (!s) continue;
+          const short = key === "five_hour" ? "5-hour" : "Weekly";
+          tiles.push(
+            [`${short} peak`, pct(s.peak)],
+            [`${short} avg peak per window`, pct(s.avgPeak)],
+            [`${short} windows seen`, String(s.seen)],
+            [`${short} next reset`, when(s.nextReset)],
+          );
+        }
+        document.getElementById("usageTiles").innerHTML = tiles
+          .map(([label, value]) => `<div class="tile"><div class="tile-label">${label}</div><div class="tile-value">${value}</div></div>`)
+          .join("");
+      }
+
+      function drawDaily() {
+        const canvas = document.getElementById("usageDailyChart");
+        const dpr = window.devicePixelRatio || 1;
+        const rect = canvas.getBoundingClientRect();
+        canvas.width = rect.width * dpr;
+        canvas.height = rect.height * dpr;
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const w = rect.width;
+        const h = rect.height;
+        const pad = { top: 10, right: 8, bottom: 30, left: 44 };
+        const plotW = w - pad.left - pad.right;
+        const plotH = h - pad.top - pad.bottom;
+        ctx.clearRect(0, 0, w, h);
+        ctx.font = "11px sans-serif";
+        ctx.fillStyle = "#94a3b8";
+        ctx.strokeStyle = "#334155";
+        ctx.lineWidth = 1;
+        const days = USE.daily;
+        if (!days.length) {
+          ctx.fillText("No data.", pad.left + 8, pad.top + 16);
+          return;
+        }
+        for (let i = 0; i <= 4; i++) {
+          const y = pad.top + plotH * (1 - i / 4);
+          ctx.beginPath();
+          ctx.moveTo(pad.left, y);
+          ctx.lineTo(w - pad.right, y);
+          ctx.stroke();
+          ctx.fillText(`${i * 25}%`, 4, y + 4);
+        }
+        const slot = plotW / days.length;
+        const barW = Math.max(1, (slot * 0.8) / 2);
+        days.forEach((d, i) => {
+          ["five_hour", "seven_day"].forEach((key, j) => {
+            const v = d[key];
+            if (v == null) return;
+            const bh = plotH * (Math.min(100, v) / 100);
+            ctx.fillStyle = COLORS[key];
+            ctx.fillRect(pad.left + i * slot + slot * 0.1 + j * barW, pad.top + plotH - bh, barW, bh);
+          });
+        });
+        ctx.fillStyle = "#94a3b8";
+        const every = Math.max(1, Math.ceil(days.length / 8));
+        days.forEach((d, i) => {
+          if (i % every === 0) ctx.fillText(d.day.slice(5), pad.left + i * slot, h - 10);
+        });
+      }
+
+      function renderUsage() {
+        renderTiles();
+        const days = USE.daily;
+        document.getElementById("usageRange").textContent =
+          days.length ? `${days[0].day} to ${days[days.length - 1].day} (local)` : "No usage snapshots";
+        drawDaily();
+      }
+
+      renderUsage();
+      window.addEventListener("resize", drawDaily);
+    })();
+"""
+
+
 def render_html(snapshots: list[dict], activity: dict | None = None) -> str:
     """Render a self-contained dashboard.html string from parsed snapshots and transcript stats."""
     if activity is None:
         activity = aggregate_transcripts([])
-    latest_cards, series_map, five_hour_starts = extract_series(snapshots)
+    latest_cards, series_map, window_starts = extract_series(snapshots)
     last_ts = snapshots[-1].get("timestamp", "N/A") if snapshots else "No data yet"
     generated_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
     payload = json.dumps(
         {
             "cards": latest_cards,
             "series": list(series_map.values()),
-            "fiveHourStarts": five_hour_starts,
+            "fiveHourStarts": window_starts["five_hour"],
+            "weeklyStarts": window_starts["seven_day"],
+            "usageStats": usage_stats(snapshots),
             "snapshotCount": len(snapshots),
             "lastTimestamp": last_ts,
             "generatedAt": generated_at,
@@ -648,7 +821,7 @@ def render_html(snapshots: list[dict], activity: dict | None = None) -> str:
       </div>
       <canvas id="chart"></canvas>
     </section>
-{ACTIVITY_HTML}  </div>
+{USAGE_HTML}{ACTIVITY_HTML}  </div>
   <script>
     const DATA = {payload};
     const COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f87171", "#f472b6"];
@@ -864,9 +1037,9 @@ def render_html(snapshots: list[dict], activity: dict | None = None) -> str:
         ctx.fillText(endLabel, w - pad.right - ctx.measureText(endLabel).width, h - 10);
       }}
 
-      // Dotted vertical lines when a new 5-hour limit started
+      // Dotted white vertical lines at each 5-hour window start
       ctx.save();
-      ctx.strokeStyle = "#64748b";
+      ctx.strokeStyle = "#ffffff";
       ctx.lineWidth = 1;
       ctx.setLineDash([2, 4]);
       (DATA.fiveHourStarts || []).forEach((iso) => {{
@@ -881,26 +1054,21 @@ def render_html(snapshots: list[dict], activity: dict | None = None) -> str:
       }});
       ctx.restore();
 
-      // Solid vertical lines when a new week started (Monday 00:00 local time)
+      // Solid white vertical lines at each weekly window start
       ctx.save();
-      ctx.strokeStyle = "#94a3b8";
+      ctx.strokeStyle = "#ffffff";
       ctx.lineWidth = 1.5;
       ctx.setLineDash([]);
-      const weekCursor = new Date(minT);
-      weekCursor.setHours(0, 0, 0, 0);
-      const daysUntilMon = (1 - weekCursor.getDay() + 7) % 7;
-      weekCursor.setDate(weekCursor.getDate() + daysUntilMon);
-      while (weekCursor.getTime() <= maxT) {{
-        const t = weekCursor.getTime();
-        if (t >= minT) {{
+      (DATA.weeklyStarts || []).forEach((iso) => {{
+        const t = new Date(iso).getTime();
+        if (t >= minT && t <= maxT) {{
           const x = pad.left + ((t - minT) / spanT) * plotW;
           ctx.beginPath();
           ctx.moveTo(x, pad.top);
           ctx.lineTo(x, pad.top + plotH);
           ctx.stroke();
         }}
-        weekCursor.setDate(weekCursor.getDate() + 7);
-      }}
+      }});
       ctx.restore();
 
       visibleSeries.forEach(({{ pts, idx }}) => {{
@@ -932,7 +1100,7 @@ def render_html(snapshots: list[dict], activity: dict | None = None) -> str:
     renderCards();
     drawChart();
     window.addEventListener("resize", drawChart);
-{ACTIVITY_JS}  </script>
+{ACTIVITY_JS}{USAGE_JS}  </script>
 </body>
 </html>
 """
