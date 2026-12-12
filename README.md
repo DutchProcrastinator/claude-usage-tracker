@@ -17,5 +17,31 @@ python3 dashboard.py --once # rebuild dashboard.html and exit
 
 If the token has expired, the tracker exits 1 and asks you to open Claude Code once to refresh it.
 
+## Running as a user service (systemd)
+To keep the dashboard running in the background and start it at login, create a user unit. Replace `/path/to/claude-usage-tracker` with your clone's location.
+
+`~/.config/systemd/user/claude-usage-dashboard.service`:
+```ini
+[Unit]
+Description=Claude Usage Tracker Dashboard
+
+[Service]
+ExecStart=/usr/bin/python3 /path/to/claude-usage-tracker/dashboard.py
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
+```
+
+Then enable and start it:
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now claude-usage-dashboard.service
+systemctl --user status claude-usage-dashboard.service   # check it is running
+journalctl --user -u claude-usage-dashboard.service -f    # follow logs
+```
+
+To keep it running after logout, enable lingering once: `loginctl enable-linger $USER`.
+
 ## Continuity Docs
 See `AGENTS.md`, `TASKS.md`, `DECISIONS.md`, and `HANDOFF.md` for project state and conventions.
