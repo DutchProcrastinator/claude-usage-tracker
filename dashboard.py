@@ -1,21 +1,26 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Generate dashboard.html from data/claude_usage.jsonl, watch for changes, and serve it."""
+"""Generate dashboard.html from data/claude_usage.jsonl and transcript sidecars, watch for changes, and serve it."""
 
 import argparse
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import statistics
 import subprocess
 import sys
 import threading
 import time
 
+import transcript_stats
+
 ROOT_DIR = Path(__file__).resolve().parent
 DATA_FILE = ROOT_DIR / "data" / "claude_usage.jsonl"
 OUTPUT_FILE = ROOT_DIR / "dashboard.html"
+BACKUP_DIR = transcript_stats.DEFAULT_BACKUP_DIR
 DEFAULT_PORT = 8766
 DEFAULT_POLL_INTERVAL = 120.0
 # Claude usage windows from tracker.py, in display order: (key, label).
@@ -167,8 +172,303 @@ def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
     return latest_cards, series_map, sorted(five_hour_starts)
 
 
-def render_html(snapshots: list[dict]) -> str:
-    """Render a self-contained dashboard.html string from parsed snapshots."""
+TOKEN_KEYS = ("requests", "input", "output", "cache_write", "cache_read")
+
+
+def load_sidecars(backup_dir: Path = BACKUP_DIR) -> list[dict]:
+    """Return every current-schema transcript sidecar under backup_dir."""
+    if not backup_dir.is_dir():
+        return []
+    sidecars = []
+    for path in sorted(backup_dir.rglob("*" + transcript_stats.SIDECAR_SUFFIX)):
+        sidecar = transcript_stats.load_sidecar(path)
+        if sidecar and sidecar.get("schema_version") == transcript_stats.SCHEMA_VERSION:
+            sidecars.append(sidecar)
+    return sidecars
+
+
+def activity_signature(backup_dir: Path = BACKUP_DIR) -> tuple[int, int]:
+    """Return (sidecar count, newest mtime_ns) so the watcher notices when the sidecars change."""
+    if not backup_dir.is_dir():
+        return (0, 0)
+    mtimes = []
+    for path in backup_dir.rglob("*" + transcript_stats.SIDECAR_SUFFIX):
+        try:
+            mtimes.append(path.stat().st_mtime_ns)
+        except FileNotFoundError:
+            continue  # removed between listing and stat; the next poll sees the change
+    return (len(mtimes), max(mtimes, default=0))
+
+
+def add_counts(total: dict, bucket: dict) -> None:
+    """Add the request and token counts of one sidecar bucket into total."""
+    for key in TOKEN_KEYS:
+        total[key] = total.get(key, 0) + int(bucket.get(key, 0))
+
+
+def session_minutes(sidecar: dict) -> float | None:
+    """Return the session length in minutes from its first to last timestamp, or None."""
+    try:
+        start = datetime.fromisoformat(sidecar["first_timestamp"].replace("Z", "+00:00"))
+        end = datetime.fromisoformat(sidecar["last_timestamp"].replace("Z", "+00:00"))
+    except (KeyError, AttributeError, ValueError):
+        return None
+    return (end - start).total_seconds() / 60.0
+
+
+def aggregate_transcripts(sidecars: list[dict]) -> dict:
+    """Combine per-session sidecars into the totals, breakdowns and series the activity panel shows.
+
+    Only counts and metadata are read; no paths or message text reach the dashboard.
+    """
+    totals = {key: 0 for key in TOKEN_KEYS}
+    models: dict[str, dict] = {}
+    projects: dict[str, dict] = {}
+    per_day: dict[str, dict] = {}
+    per_hour = [0] * 24
+    tools: Counter = Counter()
+    versions: Counter = Counter()
+    entrypoints: Counter = Counter()
+    thinking = 0
+    durations: list[float] = []
+    firsts: list[str] = []
+    lasts: list[str] = []
+    for sidecar in sidecars:
+        for name, bucket in (sidecar.get("models") or {}).items():
+            add_counts(models.setdefault(name, {}), bucket)
+            add_counts(totals, bucket)
+        for name, bucket in (sidecar.get("per_project") or {}).items():
+            add_counts(projects.setdefault(name, {}), bucket)
+        for day, bucket in (sidecar.get("per_day") or {}).items():
+            add_counts(per_day.setdefault(day, {}), bucket)
+        for hour, count in (sidecar.get("per_hour_utc") or {}).items():
+            per_hour[int(hour)] += int(count)
+        tools.update(sidecar.get("tools") or {})
+        versions.update(sidecar.get("versions") or [])
+        entrypoints.update(sidecar.get("entrypoints") or [])
+        thinking += int(sidecar.get("thinking_tokens") or 0)
+        minutes = session_minutes(sidecar)
+        if minutes is not None:
+            durations.append(minutes)
+        if sidecar.get("first_timestamp"):
+            firsts.append(sidecar["first_timestamp"])
+        if sidecar.get("last_timestamp"):
+            lasts.append(sidecar["last_timestamp"])
+    totals["sessions"] = len(sidecars)
+    totals["thinking"] = thinking
+    return {
+        "totals": totals,
+        "models": dict(sorted(models.items(), key=lambda kv: -kv[1]["requests"])),
+        "projects": dict(sorted(projects.items(), key=lambda kv: -kv[1]["requests"])),
+        "perDay": dict(sorted(per_day.items())),
+        "perHour": per_hour,
+        "tools": tools.most_common(12),
+        "versions": dict(versions.most_common()),
+        "entrypoints": dict(entrypoints.most_common()),
+        "sessionMinutesMedian": statistics.median(durations) if durations else None,
+        "sessionMinutesTotal": sum(durations),
+        "firstTimestamp": min(firsts) if firsts else None,
+        "lastTimestamp": max(lasts) if lasts else None,
+    }
+
+
+ACTIVITY_CSS = r"""
+    .tiles {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    .tile { background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 12px; }
+    .tile-label { font-size: 0.72rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .tile-value { font-size: 1.2rem; font-weight: 700; margin-top: 4px; }
+    .activity-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+      gap: 16px;
+    }
+    .section-title { font-weight: 600; font-size: 0.9rem; margin: 0 0 6px; }
+    .activity-chart { width: 100%; height: 200px; display: block; }
+    .activity-list { font-size: 0.85rem; color: var(--muted); line-height: 1.7; }
+    table.models { width: 100%; border-collapse: collapse; font-size: 0.85rem; margin-top: 8px; }
+    table.models th, table.models td {
+      text-align: right;
+      padding: 6px 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    table.models th:first-child, table.models td:first-child { text-align: left; }
+    .activity-range { color: var(--muted); font-size: 0.8rem; }
+"""
+
+ACTIVITY_HTML = """
+    <section class="chart-panel activity" style="margin-top: 24px;">
+      <div class="chart-header">
+        <strong>Claude Code Activity (from transcripts)</strong>
+        <span class="activity-range" id="activityRange"></span>
+      </div>
+      <div class="tiles" id="activityTiles"></div>
+      <div class="activity-grid">
+        <div>
+          <div class="section-title">Requests per day (UTC)</div>
+          <canvas class="activity-chart" id="dayRequestsChart"></canvas>
+        </div>
+        <div>
+          <div class="section-title">Output tokens per day (UTC)</div>
+          <canvas class="activity-chart" id="dayOutputChart"></canvas>
+        </div>
+        <div>
+          <div class="section-title">Requests by hour of day (UTC)</div>
+          <canvas class="activity-chart" id="hourChart"></canvas>
+        </div>
+        <div>
+          <div class="section-title">Top tools</div>
+          <div class="activity-list" id="toolsList"></div>
+          <div class="section-title" style="margin-top: 14px;">Versions and entrypoints</div>
+          <div class="activity-list" id="versionsList"></div>
+        </div>
+      </div>
+      <div class="section-title" style="margin-top: 18px;">Tokens by model</div>
+      <table class="models" id="modelsTable"></table>
+      <div class="section-title" style="margin-top: 18px;">Tokens by project (working directory)</div>
+      <table class="models" id="projectsTable"></table>
+    </section>
+"""
+
+ACTIVITY_JS = r"""
+    (function renderTranscriptActivity() {
+      const ACT = DATA.transcripts;
+      const COLOR_REQUESTS = "#38bdf8";
+      const COLOR_OUTPUT = "#a78bfa";
+      const COLOR_HOURS = "#34d399";
+
+      function esc(value) {
+        return String(value).replace(/[&<>"']/g, (c) => ({
+          "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+        })[c]);
+      }
+      function fmt(n) {
+        return Math.round(n || 0).toLocaleString();
+      }
+      function compact(n) {
+        n = n || 0;
+        if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+        if (n >= 1e6) return (n / 1e6).toFixed(2) + "M";
+        if (n >= 1e3) return (n / 1e3).toFixed(1) + "k";
+        return String(Math.round(n));
+      }
+
+      function renderTiles() {
+        const t = ACT.totals;
+        const tiles = [
+          ["Sessions", fmt(t.sessions)],
+          ["Requests", fmt(t.requests)],
+          ["Input tokens", compact(t.input)],
+          ["Output tokens", compact(t.output)],
+          ["Cache write", compact(t.cache_write)],
+          ["Cache read", compact(t.cache_read)],
+          ["Thinking tokens", compact(t.thinking)],
+          ["Median session", ACT.sessionMinutesMedian == null ? "N/A" : Math.round(ACT.sessionMinutesMedian) + " min"],
+          ["Total session time", ACT.sessionMinutesTotal == null ? "N/A" : (ACT.sessionMinutesTotal / 60).toFixed(1) + " h"],
+        ];
+        document.getElementById("activityTiles").innerHTML = tiles
+          .map(([label, value]) => `<div class="tile"><div class="tile-label">${label}</div><div class="tile-value">${value}</div></div>`)
+          .join("");
+      }
+
+      function drawBars(canvasId, labels, values, color) {
+        const canvas = document.getElementById(canvasId);
+        const dpr = window.devicePixelRatio || 1;
+        const rect = canvas.getBoundingClientRect();
+        canvas.width = rect.width * dpr;
+        canvas.height = rect.height * dpr;
+        const ctx = canvas.getContext("2d");
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const w = rect.width;
+        const h = rect.height;
+        const pad = { top: 10, right: 8, bottom: 30, left: 52 };
+        const plotW = w - pad.left - pad.right;
+        const plotH = h - pad.top - pad.bottom;
+        ctx.clearRect(0, 0, w, h);
+        ctx.font = "11px sans-serif";
+        ctx.fillStyle = "#94a3b8";
+        ctx.strokeStyle = "#334155";
+        ctx.lineWidth = 1;
+        if (!values.length) {
+          ctx.fillText("No data.", pad.left + 8, pad.top + 16);
+          return;
+        }
+        const maxV = Math.max(1, ...values);
+        for (let i = 0; i <= 4; i++) {
+          const y = pad.top + plotH * (1 - i / 4);
+          ctx.beginPath();
+          ctx.moveTo(pad.left, y);
+          ctx.lineTo(w - pad.right, y);
+          ctx.stroke();
+          ctx.fillText(compact((maxV * i) / 4), 4, y + 4);
+        }
+        const slot = plotW / values.length;
+        const barW = Math.max(1, slot * 0.75);
+        ctx.fillStyle = color;
+        values.forEach((v, i) => {
+          const bh = plotH * (v / maxV);
+          const x = pad.left + i * slot + (slot - barW) / 2;
+          ctx.fillRect(x, pad.top + plotH - bh, barW, bh);
+        });
+        ctx.fillStyle = "#94a3b8";
+        const every = Math.max(1, Math.ceil(labels.length / 8));
+        labels.forEach((label, i) => {
+          if (i % every === 0) ctx.fillText(label, pad.left + i * slot, h - 10);
+        });
+      }
+
+      function renderModelsTable() {
+        const rows = Object.entries(ACT.models).map(([name, b]) =>
+          `<tr><td>${esc(name)}</td><td>${fmt(b.requests)}</td><td>${compact(b.input)}</td>` +
+          `<td>${compact(b.output)}</td><td>${compact(b.cache_write)}</td><td>${compact(b.cache_read)}</td></tr>`
+        ).join("");
+        document.getElementById("modelsTable").innerHTML =
+          "<tr><th>Model</th><th>Requests</th><th>Input</th><th>Output</th><th>Cache write</th><th>Cache read</th></tr>" +
+          (rows || '<tr><td colspan="6">No transcript data.</td></tr>');
+      }
+
+      function renderProjectsTable() {
+        const rows = Object.entries(ACT.projects).map(([name, b]) =>
+          `<tr><td>${esc(name)}</td><td>${fmt(b.requests)}</td><td>${compact(b.input)}</td>` +
+          `<td>${compact(b.output)}</td><td>${compact(b.cache_write)}</td><td>${compact(b.cache_read)}</td></tr>`
+        ).join("");
+        document.getElementById("projectsTable").innerHTML =
+          "<tr><th>Project</th><th>Requests</th><th>Input</th><th>Output</th><th>Cache write</th><th>Cache read</th></tr>" +
+          (rows || '<tr><td colspan="6">No transcript data.</td></tr>');
+      }
+
+      function renderActivity() {
+        renderTiles();
+        const days = Object.keys(ACT.perDay);
+        document.getElementById("activityRange").textContent =
+          ACT.firstTimestamp ? `${ACT.firstTimestamp.slice(0, 10)} to ${ACT.lastTimestamp.slice(0, 10)}` : "No transcripts found";
+        drawBars("dayRequestsChart", days.map((d) => d.slice(5)), days.map((d) => ACT.perDay[d].requests), COLOR_REQUESTS);
+        drawBars("dayOutputChart", days.map((d) => d.slice(5)), days.map((d) => ACT.perDay[d].output), COLOR_OUTPUT);
+        drawBars("hourChart", ACT.perHour.map((_, h) => String(h).padStart(2, "0")), ACT.perHour, COLOR_HOURS);
+        document.getElementById("toolsList").innerHTML = ACT.tools.length
+          ? ACT.tools.map(([name, count]) => `${esc(name)}: ${fmt(count)}`).join("<br>")
+          : "No tool calls found.";
+        const versions = Object.entries(ACT.versions).map(([v, c]) => `${esc(v)} (${c})`).join(", ") || "N/A";
+        const entrypoints = Object.entries(ACT.entrypoints).map(([e, c]) => `${esc(e)} (${c})`).join(", ") || "N/A";
+        document.getElementById("versionsList").innerHTML = `Versions: ${versions}<br>Entrypoints: ${entrypoints}`;
+        renderModelsTable();
+        renderProjectsTable();
+      }
+
+      renderActivity();
+      window.addEventListener("resize", renderActivity);
+    })();
+"""
+
+
+def render_html(snapshots: list[dict], activity: dict | None = None) -> str:
+    """Render a self-contained dashboard.html string from parsed snapshots and transcript stats."""
+    if activity is None:
+        activity = aggregate_transcripts([])
     latest_cards, series_map, five_hour_starts = extract_series(snapshots)
     last_ts = snapshots[-1].get("timestamp", "N/A") if snapshots else "No data yet"
     generated_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -180,6 +480,7 @@ def render_html(snapshots: list[dict]) -> str:
             "snapshotCount": len(snapshots),
             "lastTimestamp": last_ts,
             "generatedAt": generated_at,
+            "transcripts": activity,
         }
     )
 
@@ -309,7 +610,7 @@ def render_html(snapshots: list[dict]) -> str:
     }}
     .timespan-input {{ width: 72px; }}
     canvas {{ width: 100%; height: 340px; display: block; }}
-  </style>
+{ACTIVITY_CSS}  </style>
 </head>
 <body>
   <div class="container">
@@ -347,7 +648,7 @@ def render_html(snapshots: list[dict]) -> str:
       </div>
       <canvas id="chart"></canvas>
     </section>
-  </div>
+{ACTIVITY_HTML}  </div>
   <script>
     const DATA = {payload};
     const COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f87171", "#f472b6"];
@@ -631,18 +932,26 @@ def render_html(snapshots: list[dict]) -> str:
     renderCards();
     drawChart();
     window.addEventListener("resize", drawChart);
-  </script>
+{ACTIVITY_JS}  </script>
 </body>
 </html>
 """
 
 
-def build_dashboard(data_path: Path = DATA_FILE, output_path: Path = OUTPUT_FILE) -> None:
-    """Regenerate output_path from data_path."""
+def build_dashboard(
+    data_path: Path = DATA_FILE,
+    output_path: Path = OUTPUT_FILE,
+    backup_dir: Path = BACKUP_DIR,
+) -> None:
+    """Regenerate output_path from the usage snapshots and the transcript sidecars."""
     snapshots = load_snapshots(data_path)
-    html = render_html(snapshots)
+    activity = aggregate_transcripts(load_sidecars(backup_dir))
+    html = render_html(snapshots, activity)
     output_path.write_text(html, encoding="utf-8")
-    print(f"Generated {output_path.name} ({len(snapshots)} snapshots)")
+    print(
+        f"Generated {output_path.name} ({len(snapshots)} snapshots, "
+        f"{activity['totals']['sessions']} transcript sessions)"
+    )
 
 
 def watch_loop(
@@ -650,23 +959,36 @@ def watch_loop(
     output_path: Path,
     interval: float,
     stop_event: threading.Event,
+    backup_dir: Path = BACKUP_DIR,
 ) -> None:
-    """Poll data_path for mtime/size changes and rebuild output_path."""
-    last_sig: tuple[int, int] | None = None
+    """Poll the usage file and the transcript sidecars, and rebuild output_path when either changes."""
+    last_sig: tuple | None = None
     while not stop_event.is_set():
         if data_path.exists():
             stat = data_path.stat()
-            sig = (stat.st_mtime_ns, stat.st_size)
+            sig: tuple = (stat.st_mtime_ns, stat.st_size)
         else:
             sig = (0, 0)
+        sig = sig + activity_signature(backup_dir)
         if sig != last_sig:
-            build_dashboard(data_path, output_path)
+            build_dashboard(data_path, output_path, backup_dir)
             last_sig = sig
         stop_event.wait(interval)
 
 
+def sync_transcripts() -> None:
+    """Refresh the transcript sidecars from ~/.claude/projects and report any errors on stderr."""
+    try:
+        report = transcript_stats.sync(transcript_stats.DEFAULT_PROJECTS_DIR, BACKUP_DIR, prune=False)
+    except OSError as exc:
+        print(f"Transcript sync failed: {exc}", file=sys.stderr)
+        return
+    for error in report["errors"]:
+        print(f"Transcript sync error: {error}", file=sys.stderr)
+
+
 def tracker_loop(interval: float, stop_event: threading.Event) -> None:
-    """Run tracker.py immediately and then every `interval` seconds."""
+    """Run tracker.py and the transcript sync immediately, then every `interval` seconds."""
     tracker_script = ROOT_DIR / "tracker.py"
     while not stop_event.is_set():
         try:
@@ -681,6 +1003,7 @@ def tracker_loop(interval: float, stop_event: threading.Event) -> None:
                 print(f"tracker.py exited {result.returncode}: {err}", file=sys.stderr)
         except OSError as exc:
             print(f"Failed to run tracker.py: {exc}", file=sys.stderr)
+        sync_transcripts()
         stop_event.wait(interval)
 
 
@@ -701,7 +1024,8 @@ def main() -> int:
         return 1
 
     if args.once:
-        build_dashboard(DATA_FILE, OUTPUT_FILE)
+        sync_transcripts()
+        build_dashboard(DATA_FILE, OUTPUT_FILE, BACKUP_DIR)
         return 0
 
     stop_event = threading.Event()
