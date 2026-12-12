@@ -12,8 +12,14 @@ It reuses the OAuth token that Claude Code already stores in `~/.claude/.credent
 python3 tracker.py          # record one snapshot
 python3 dashboard.py        # serve dashboard at http://127.0.0.1:8765/dashboard.html
 python3 dashboard.py --once # rebuild dashboard.html and exit
+python3 transcript_stats.py # summarise Claude Code transcripts into ~/.claude/backup/projects/
 ```
 `dashboard.py` also polls `tracker.py` every 120 seconds (`--poll-interval`, 0 disables).
+
+## Claude Code activity
+`transcript_stats.py` reads your Claude Code transcripts in `~/.claude/projects/` without modifying them. It writes one small `.stats.json` per session to `~/.claude/backup/projects/`, holding counts and metadata only, no message text. Unchanged transcripts are skipped. Removed transcripts are reported, and `--prune` deletes their summaries.
+
+The dashboard shows these as a "Claude Code Activity" panel: totals, requests and output per day, requests by hour (UTC), top tools, and tokens by model and by project. The dashboard refreshes them on each `tracker.py` poll and with `--once`. Project paths appear in the local `dashboard.html`, which is gitignored.
 
 If the token has expired, the tracker exits 1 and asks you to open Claude Code once to refresh it.
 

@@ -9,6 +9,8 @@ Stack: Python 3 (standard library only).
 ## Security Rules
 - Read the OAuth token only in memory. Never log, print, copy, or commit it.
 - Keep `data/` gitignored. Store only the usage windows (`tracker.WINDOW_KEYS`), not the full response.
+- Read `~/.claude/projects` transcripts read-only. Sidecars in `~/.claude/backup/projects/` hold counts and metadata only, never message text.
+- `dashboard.html` embeds usage numbers and project paths. Keep it gitignored.
 
 ## State-Sync Rules
 - Verify scripts run cleanly before committing.
@@ -21,5 +23,5 @@ Stack: Python 3 (standard library only).
 - Never swallow errors silently; log to stderr and exit non-zero on failure.
 
 ## Verification & Git Hygiene
-- Test locally: `python3 tracker.py` and `python3 dashboard.py --once`.
+- Test locally: `python3 tracker.py`, `python3 dashboard.py --once`, and `python3 transcript_stats.py`.
 - Make small, atomic commits after verified changes; push to `origin` when a remote is configured.
