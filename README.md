@@ -14,7 +14,7 @@ python3 dashboard.py        # serve dashboard at http://127.0.0.1:8765/dashboard
 python3 dashboard.py --once # rebuild dashboard.html and exit
 python3 transcript_stats.py # summarise Claude Code transcripts into ~/.claude/backup/projects/
 ```
-`dashboard.py` also polls `tracker.py` every 120 seconds (`--poll-interval`, 0 disables).
+`dashboard.py` also polls `tracker.py` every 120 seconds by default (`--poll-interval`, 0 disables). The usage endpoint rate-limits (HTTP 429) when polled too often, so run only one poller (the dashboard service uses `--poll-interval 300`).
 
 ## Claude Code activity
 `transcript_stats.py` reads your Claude Code transcripts in `~/.claude/projects/` without modifying them. It writes one small `.stats.json` per session to `~/.claude/backup/projects/`, holding counts and metadata only, no message text. Unchanged transcripts are skipped. Removed transcripts are reported, and `--prune` deletes their summaries.
@@ -27,7 +27,7 @@ If the token has expired, the tracker exits 1 and asks you to open Claude Code o
 The Usage Stats panel shows peak usage, the average peak per window, windows seen, the next reset, and daily peaks for the five-hour and weekly windows, all from `data/claude_usage.jsonl`. Peaks come only from snapshots, so sparse sampling can understate them. The chart draws a dotted white line at each five-hour window start and a solid white line at each weekly window start.
 
 ## Recording on a schedule
-The dashboard polls `tracker.py` only while it runs. To record without the dashboard, run `tracker.py` from a user timer. Create `~/.config/systemd/user/claude-usage-tracker.service`:
+The dashboard polls `tracker.py` only while it runs. To record without the dashboard, run `tracker.py` from a user timer (do not run the timer and the dashboard poller together: the duplicate requests trigger 429s). Create `~/.config/systemd/user/claude-usage-tracker.service`:
 ```ini
 [Unit]
 Description=Log Claude usage snapshot
@@ -52,7 +52,7 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-Enable it with `systemctl --user enable --now claude-usage-tracker.timer`. A failed run (expired token, rate limit) exits 1 and shows in `journalctl --user -u claude-usage-tracker.service`.
+Enable it with `systemctl --user enable --now claude-usage-tracker.timer`. A failed run (expired token, network error) exits 1 and shows in `journalctl --user -u claude-usage-tracker.service`.
 
 ## Running as a user service (systemd)
 To keep the dashboard running in the background and start it at login, create a user unit. Replace `/path/to/claude-usage-tracker` with your clone's location.
@@ -82,3 +82,4 @@ To keep it running after logout, enable lingering once: `loginctl enable-linger 
 
 ## Continuity Docs
 See `AGENTS.md`, `TASKS.md`, `DECISIONS.md`, and `HANDOFF.md` for project state and conventions.
+A rate-limited run (HTTP 429) logs a warning to stderr and exits 0 without appending a snapshot.

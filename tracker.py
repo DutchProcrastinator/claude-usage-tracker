@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
+import urllib.error
 import urllib.request
 
 ROOT_DIR = Path(__file__).resolve().parent
@@ -24,6 +25,10 @@ WINDOW_KEYS = ("five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet")
 
 class TrackerError(Exception):
     """A failure that stops this run; main() prints it and exits 1."""
+
+
+class RateLimited(TrackerError):
+    """The usage endpoint answered 429; this run is skipped and the next poll retries."""
 
 
 def load_access_token(path: Path = CREDENTIALS_FILE) -> str:
@@ -52,8 +57,14 @@ def fetch_usage(token: str) -> dict:
     try:
         with urllib.request.urlopen(request, timeout=REQUEST_TIMEOUT) as resp:
             body = resp.read().decode("utf-8")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            retry_after = exc.headers.get("Retry-After")
+            hint = f"; server asks to retry after {retry_after}s" if retry_after else ""
+            raise RateLimited(f"usage request rate-limited (HTTP 429){hint}; skipping this run") from None
+        raise TrackerError(f"usage request failed: {exc}") from None
     except OSError as exc:
-        # HTTPError and URLError are both OSError subclasses; the message has no token.
+        # URLError is an OSError subclass (HTTPError is handled above); the message has no token.
         raise TrackerError(f"usage request failed: {exc}") from None
     try:
         payload = json.loads(body)
@@ -81,12 +92,15 @@ def append_snapshot(usage: dict, output_path: Path = DATA_FILE) -> None:
 
 
 def main() -> int:
-    """Record one snapshot. Returns 0 on success, 1 on any failure."""
+    """Record one snapshot. Returns 0 on success or a rate-limit skip, 1 on any other failure."""
     try:
         usage = pick_windows(fetch_usage(load_access_token()))
         if not usage:
             raise TrackerError("usage response contained no known limit windows")
         append_snapshot(usage)
+    except RateLimited as exc:
+        print(f"Warning: {exc}", file=sys.stderr)
+        return 0
     except TrackerError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
