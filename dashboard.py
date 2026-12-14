@@ -26,6 +26,7 @@ OUTPUT_FILE = ROOT_DIR / "dashboard.html"
 BACKUP_DIR = transcript_stats.DEFAULT_BACKUP_DIR
 DEFAULT_PORT = 8766
 DEFAULT_POLL_INTERVAL = 120.0
+STALE_AFTER = timedelta(minutes=20)  # newest snapshot older than this: cards show N/A
 # Claude usage windows from tracker.py, in display order: (key, label).
 WINDOW_LABELS = (
     ("five_hour", "Five Hour Limit"),
@@ -149,6 +150,13 @@ def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
 
     if snapshots:
         last_groups = snapshot_groups(snapshots[-1])
+        stale_since = None
+        try:
+            last_ts = datetime.fromisoformat(snapshots[-1]["timestamp"])
+            if now_dt - last_ts > STALE_AFTER:
+                stale_since = last_ts.isoformat()
+        except (KeyError, ValueError, TypeError):
+            pass
         for group in last_groups:
             g_name = group.get("name", "Unknown")
             for bucket in group.get("buckets", []):
@@ -161,8 +169,11 @@ def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
                             pct = None  # window ended with no newer snapshot: usage unknown, not 100%
                     except ValueError:
                         pass
+                if stale_since:
+                    pct = None  # tracker has not recorded lately: the last value is not current
                 latest_cards.append(
                     {
+                        "stale_since": stale_since,
                         "id": bucket.get("id", ""),
                         "group": g_name,
                         "name": bucket.get("name", ""),
@@ -937,7 +948,7 @@ def render_html(snapshots: list[dict], machines: list[tuple[str, dict]] | None =
         const div = document.createElement("div");
         div.className = "card" + (visible.has(c.id) ? "" : " hidden");
         const pctText = c.pct === null ? "N/A" : `${{c.pct}}%`;
-        const resetText = c.reset_time ? `Resets: ${{new Date(c.reset_time).toLocaleString()}}` : "No active reset window";
+        const resetText = c.stale_since ? `No data since ${{new Date(c.stale_since).toLocaleString()}}` : c.reset_time ? `Resets: ${{new Date(c.reset_time).toLocaleString()}}` : "No active reset window";
         div.innerHTML = `
           <div class="card-info">
             <div class="card-group">${{c.group}}</div>
