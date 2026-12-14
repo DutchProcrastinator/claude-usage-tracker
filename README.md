@@ -80,6 +80,30 @@ journalctl --user -u claude-usage-dashboard.service -f    # follow logs
 
 To keep it running after logout, enable lingering once: `loginctl enable-linger $USER`.
 
+## Keeping the token fresh on a headless host
+
+The tracker never refreshes the OAuth token; Claude Code does. On a host where nobody uses Claude Code, the token expires after about 7 hours and the tracker exits 1. A systemd timer that makes one tiny headless call keeps it fresh. `haiku.py` makes that call: it asks Claude (Haiku) for a haiku, appends it to `data/haiku.jsonl`, and the dashboard shows the latest one at the bottom. Use units like these, adjusting paths:
+
+```ini
+# claude-token-keepalive.service
+[Service]
+Type=oneshot
+Environment=HOME=/root
+Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin
+WorkingDirectory=/tmp
+ExecStart=/usr/bin/python3 /opt/claude-usage-tracker/haiku.py
+
+# claude-token-keepalive.timer
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=3h
+Persistent=true
+[Install]
+WantedBy=timers.target
+```
+
+Run `python3 haiku.py` by hand to test it. Each run costs one small Haiku call. Whether it refreshes an unexpired token is unverified; check `expiresAt` in `~/.claude/.credentials.json` after a few hours.
+
 ## Continuity Docs
 See `AGENTS.md`, `TASKS.md`, `DECISIONS.md`, and `HANDOFF.md` for project state and conventions.
 A rate-limited run (HTTP 429) logs a warning to stderr and exits 0 without appending a snapshot.

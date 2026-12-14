@@ -666,6 +666,7 @@ def render_html(snapshots: list[dict], machines: list[tuple[str, dict]] | None =
     if not machines:
         machines = [(socket.gethostname(), aggregate_transcripts([]))]
     activity_html, activity_js = machine_panels(machines)
+    haiku_block = haiku_html(load_latest_haiku())
     latest_cards, series_map, window_starts = extract_series(snapshots)
     last_ts = snapshots[-1].get("timestamp", "N/A") if snapshots else "No data yet"
     generated_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -720,7 +721,7 @@ def render_html(snapshots: list[dict], machines: list[tuple[str, dict]] | None =
     }}
     h1 {{ margin: 0; font-size: 1.5rem; }}
     .meta {{ color: var(--muted); font-size: 0.875rem; }}
-    .cards {{
+{HAIKU_CSS}    .cards {{
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
       gap: 16px;
@@ -847,7 +848,7 @@ def render_html(snapshots: list[dict], machines: list[tuple[str, dict]] | None =
       </div>
       <canvas id="chart"></canvas>
     </section>
-{USAGE_HTML}{activity_html}  </div>
+{USAGE_HTML}{activity_html}{haiku_block}  </div>
   <script>
     const DATA = {payload};
     const COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f87171", "#f472b6"];
@@ -1129,6 +1130,37 @@ def render_html(snapshots: list[dict], machines: list[tuple[str, dict]] | None =
 {activity_js}{USAGE_JS}  </script>
 </body>
 </html>
+"""
+
+
+def load_latest_haiku(path: Path = ROOT_DIR / "data" / "haiku.jsonl") -> dict | None:
+    """Return the newest {timestamp, text} entry from the haiku log, or None."""
+    if not path.exists():
+        return None
+    latest = None
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(entry, dict) and entry.get("text"):
+            latest = entry
+    return latest
+
+
+def haiku_html(entry: dict | None) -> str:
+    """Render the latest haiku as a footer block; empty when there is none."""
+    if not entry:
+        return ""
+    when = str(entry.get("timestamp", ""))[:16].replace("T", " ")
+    lines = "<br>".join(htmllib.escape(part) for part in str(entry["text"]).splitlines())
+    return f'<footer class="haiku"><p>{lines}</p><span>keepalive haiku, {when} UTC</span></footer>'
+
+
+HAIKU_CSS = """
+    .haiku { margin-top: 24px; padding-top: 16px; border-top: 1px solid var(--border); text-align: center; color: var(--muted); font-style: italic; }
+    .haiku p { margin: 0 0 6px; }
+    .haiku span { font-size: 0.75rem; font-style: normal; }
 """
 
 
