@@ -83,3 +83,5 @@ To keep it running after logout, enable lingering once: `loginctl enable-linger 
 ## Continuity Docs
 See `AGENTS.md`, `TASKS.md`, `DECISIONS.md`, and `HANDOFF.md` for project state and conventions.
 A rate-limited run (HTTP 429) logs a warning to stderr and exits 0 without appending a snapshot.
+
+**Multiple machines:** sidecars of other machines go in `~/.claude/backup/machines/<name>/` (e.g. rsynced in); the dashboard shows the shared usage stats once and a separate "Usage on <machine>" activity panel per machine.

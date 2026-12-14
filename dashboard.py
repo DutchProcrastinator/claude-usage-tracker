@@ -7,8 +7,11 @@ from collections import Counter
 from datetime import datetime, timedelta, timezone
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+import html as htmllib
 import json
 from pathlib import Path
+import re
+import socket
 import statistics
 import subprocess
 import sys
@@ -253,16 +256,30 @@ def load_sidecars(backup_dir: Path = BACKUP_DIR) -> list[dict]:
     return sidecars
 
 
+def machine_dirs(backup_dir: Path = BACKUP_DIR) -> list[Path]:
+    """Return the sidecar folders of other machines: <backup_dir>/../machines/<name>/ (synced in by rsync)."""
+    root = backup_dir.parent / "machines"
+    return sorted(p for p in root.iterdir() if p.is_dir()) if root.is_dir() else []
+
+
+def load_machines(backup_dir: Path = BACKUP_DIR) -> list[tuple[str, list[dict]]]:
+    """Return [(machine name, sidecars)]: this host first, then every synced machine. Empty machines are hidden."""
+    machines = [(socket.gethostname(), load_sidecars(backup_dir))]
+    machines += [(path.name, load_sidecars(path)) for path in machine_dirs(backup_dir)]
+    return [m for m in machines if m[1]] or machines[:1]
+
+
 def activity_signature(backup_dir: Path = BACKUP_DIR) -> tuple[int, int]:
     """Return (sidecar count, newest mtime_ns) so the watcher notices when the sidecars change."""
-    if not backup_dir.is_dir():
-        return (0, 0)
     mtimes = []
-    for path in backup_dir.rglob("*" + transcript_stats.SIDECAR_SUFFIX):
-        try:
-            mtimes.append(path.stat().st_mtime_ns)
-        except FileNotFoundError:
-            continue  # removed between listing and stat; the next poll sees the change
+    for folder in [backup_dir, *machine_dirs(backup_dir)]:
+        if not folder.is_dir():
+            continue
+        for path in folder.rglob("*" + transcript_stats.SIDECAR_SUFFIX):
+            try:
+                mtimes.append(path.stat().st_mtime_ns)
+            except FileNotFoundError:
+                continue  # removed between listing and stat; the next poll sees the change
     return (len(mtimes), max(mtimes, default=0))
 
 
@@ -369,7 +386,7 @@ ACTIVITY_CSS = r"""
 ACTIVITY_HTML = """
     <section class="chart-panel activity" style="margin-top: 24px;">
       <div class="chart-header">
-        <strong>Claude Code Activity (from transcripts)</strong>
+        <strong>Usage on __MACHINE__ (from transcripts)</strong>
         <span class="activity-range" id="activityRange"></span>
       </div>
       <div class="tiles" id="activityTiles"></div>
@@ -402,7 +419,8 @@ ACTIVITY_HTML = """
 
 ACTIVITY_JS = r"""
     (function renderTranscriptActivity() {
-      const ACT = DATA.transcripts;
+      const ACT = DATA.machines[__IDX__].activity;
+      const byId = (id) => document.getElementById(id + "-__IDX__");
       const COLOR_REQUESTS = "#38bdf8";
       const COLOR_OUTPUT = "#a78bfa";
       const COLOR_HOURS = "#34d399";
@@ -436,13 +454,13 @@ ACTIVITY_JS = r"""
           ["Median session", ACT.sessionMinutesMedian == null ? "N/A" : Math.round(ACT.sessionMinutesMedian) + " min"],
           ["Total session time", ACT.sessionMinutesTotal == null ? "N/A" : (ACT.sessionMinutesTotal / 60).toFixed(1) + " h"],
         ];
-        document.getElementById("activityTiles").innerHTML = tiles
+        byId("activityTiles").innerHTML = tiles
           .map(([label, value]) => `<div class="tile"><div class="tile-label">${label}</div><div class="tile-value">${value}</div></div>`)
           .join("");
       }
 
       function drawBars(canvasId, labels, values, color) {
-        const canvas = document.getElementById(canvasId);
+        const canvas = byId(canvasId);
         const dpr = window.devicePixelRatio || 1;
         const rect = canvas.getBoundingClientRect();
         canvas.width = rect.width * dpr;
@@ -492,7 +510,7 @@ ACTIVITY_JS = r"""
           `<tr><td>${esc(name)}</td><td>${fmt(b.requests)}</td><td>${compact(b.input)}</td>` +
           `<td>${compact(b.output)}</td><td>${compact(b.cache_write)}</td><td>${compact(b.cache_read)}</td></tr>`
         ).join("");
-        document.getElementById("modelsTable").innerHTML =
+        byId("modelsTable").innerHTML =
           "<tr><th>Model</th><th>Requests</th><th>Input</th><th>Output</th><th>Cache write</th><th>Cache read</th></tr>" +
           (rows || '<tr><td colspan="6">No transcript data.</td></tr>');
       }
@@ -502,7 +520,7 @@ ACTIVITY_JS = r"""
           `<tr><td>${esc(name)}</td><td>${fmt(b.requests)}</td><td>${compact(b.input)}</td>` +
           `<td>${compact(b.output)}</td><td>${compact(b.cache_write)}</td><td>${compact(b.cache_read)}</td></tr>`
         ).join("");
-        document.getElementById("projectsTable").innerHTML =
+        byId("projectsTable").innerHTML =
           "<tr><th>Project</th><th>Requests</th><th>Input</th><th>Output</th><th>Cache write</th><th>Cache read</th></tr>" +
           (rows || '<tr><td colspan="6">No transcript data.</td></tr>');
       }
@@ -510,17 +528,17 @@ ACTIVITY_JS = r"""
       function renderActivity() {
         renderTiles();
         const days = Object.keys(ACT.perDay);
-        document.getElementById("activityRange").textContent =
+        byId("activityRange").textContent =
           ACT.firstTimestamp ? `${ACT.firstTimestamp.slice(0, 10)} to ${ACT.lastTimestamp.slice(0, 10)}` : "No transcripts found";
         drawBars("dayRequestsChart", days.map((d) => d.slice(5)), days.map((d) => ACT.perDay[d].requests), COLOR_REQUESTS);
         drawBars("dayOutputChart", days.map((d) => d.slice(5)), days.map((d) => ACT.perDay[d].output), COLOR_OUTPUT);
         drawBars("hourChart", ACT.perHour.map((_, h) => String(h).padStart(2, "0")), ACT.perHour, COLOR_HOURS);
-        document.getElementById("toolsList").innerHTML = ACT.tools.length
+        byId("toolsList").innerHTML = ACT.tools.length
           ? ACT.tools.map(([name, count]) => `${esc(name)}: ${fmt(count)}`).join("<br>")
           : "No tool calls found.";
         const versions = Object.entries(ACT.versions).map(([v, c]) => `${esc(v)} (${c})`).join(", ") || "N/A";
         const entrypoints = Object.entries(ACT.entrypoints).map(([e, c]) => `${esc(e)} (${c})`).join(", ") || "N/A";
-        document.getElementById("versionsList").innerHTML = `Versions: ${versions}<br>Entrypoints: ${entrypoints}`;
+        byId("versionsList").innerHTML = `Versions: ${versions}<br>Entrypoints: ${entrypoints}`;
         renderModelsTable();
         renderProjectsTable();
       }
@@ -636,10 +654,21 @@ USAGE_JS = r"""
 """
 
 
-def render_html(snapshots: list[dict], activity: dict | None = None) -> str:
-    """Render a self-contained dashboard.html string from parsed snapshots and transcript stats."""
-    if activity is None:
-        activity = aggregate_transcripts([])
+def machine_panels(machines: list[tuple[str, dict]]) -> tuple[str, str]:
+    """Return (HTML, JS) with one activity panel per machine; element ids and data index are suffixed per machine."""
+    panels, scripts = [], []
+    for idx, (name, _) in enumerate(machines):
+        panel = ACTIVITY_HTML.replace("__MACHINE__", htmllib.escape(name))
+        panels.append(re.sub(r'id="(\w+)"', lambda m: f'id="{m.group(1)}-{idx}"', panel))
+        scripts.append(ACTIVITY_JS.replace("__IDX__", str(idx)))
+    return "".join(panels), "".join(scripts)
+
+
+def render_html(snapshots: list[dict], machines: list[tuple[str, dict]] | None = None) -> str:
+    """Render a self-contained dashboard.html string from parsed snapshots and per-machine transcript stats."""
+    if not machines:
+        machines = [(socket.gethostname(), aggregate_transcripts([]))]
+    activity_html, activity_js = machine_panels(machines)
     latest_cards, series_map, window_starts = extract_series(snapshots)
     last_ts = snapshots[-1].get("timestamp", "N/A") if snapshots else "No data yet"
     generated_at = datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
@@ -653,7 +682,7 @@ def render_html(snapshots: list[dict], activity: dict | None = None) -> str:
             "snapshotCount": len(snapshots),
             "lastTimestamp": last_ts,
             "generatedAt": generated_at,
-            "transcripts": activity,
+            "machines": [{"name": name, "activity": activity} for name, activity in machines],
         }
     )
 
@@ -821,7 +850,7 @@ def render_html(snapshots: list[dict], activity: dict | None = None) -> str:
       </div>
       <canvas id="chart"></canvas>
     </section>
-{USAGE_HTML}{ACTIVITY_HTML}  </div>
+{USAGE_HTML}{activity_html}  </div>
   <script>
     const DATA = {payload};
     const COLORS = ["#38bdf8", "#a78bfa", "#34d399", "#fbbf24", "#f87171", "#f472b6"];
@@ -1100,7 +1129,7 @@ def render_html(snapshots: list[dict], activity: dict | None = None) -> str:
     renderCards();
     drawChart();
     window.addEventListener("resize", drawChart);
-{ACTIVITY_JS}{USAGE_JS}  </script>
+{activity_js}{USAGE_JS}  </script>
 </body>
 </html>
 """
@@ -1113,13 +1142,10 @@ def build_dashboard(
 ) -> None:
     """Regenerate output_path from the usage snapshots and the transcript sidecars."""
     snapshots = load_snapshots(data_path)
-    activity = aggregate_transcripts(load_sidecars(backup_dir))
-    html = render_html(snapshots, activity)
-    output_path.write_text(html, encoding="utf-8")
-    print(
-        f"Generated {output_path.name} ({len(snapshots)} snapshots, "
-        f"{activity['totals']['sessions']} transcript sessions)"
-    )
+    machines = [(name, aggregate_transcripts(sidecars)) for name, sidecars in load_machines(backup_dir)]
+    output_path.write_text(render_html(snapshots, machines), encoding="utf-8")
+    sessions = ", ".join(f"{name}: {activity['totals']['sessions']}" for name, activity in machines)
+    print(f"Generated {output_path.name} ({len(snapshots)} snapshots, transcript sessions {sessions})")
 
 
 def watch_loop(
@@ -1177,6 +1203,7 @@ def tracker_loop(interval: float, stop_event: threading.Event) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Build, watch, and serve Claude usage dashboard.")
+    parser.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1; use 0.0.0.0 for LAN access)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"HTTP port (default: {DEFAULT_PORT}, not 8000)")
     parser.add_argument("--interval", type=float, default=1.0, help="Watch poll interval in seconds (default: 1.0)")
     parser.add_argument("--poll-interval", type=float, default=DEFAULT_POLL_INTERVAL, help=f"Tracker poll interval in seconds (default: {DEFAULT_POLL_INTERVAL:g}, 0 to disable)")
@@ -1220,8 +1247,8 @@ def main() -> int:
     watcher.start()
 
     handler = partial(SimpleHTTPRequestHandler, directory=str(ROOT_DIR))
-    server = ThreadingHTTPServer(("127.0.0.1", args.port), handler)
-    print(f"Serving dashboard at http://127.0.0.1:{args.port}/dashboard.html (watching {DATA_FILE.name})")
+    server = ThreadingHTTPServer((args.host, args.port), handler)
+    print(f"Serving dashboard at http://{args.host}:{args.port}/dashboard.html (watching {DATA_FILE.name})")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
