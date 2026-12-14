@@ -39,6 +39,7 @@ Two parts:
 - Read `HANDOFF.md`, `TASKS.md`, and `DECISIONS.md` before exploring.
 
 ## Current state (as of 2026-12-12)
-- Latest commit `ba0ba8e` (usage stats panel, white window-start markers) is pushed to `origin/main`. See HANDOFF.md.
+- Latest feature commit `6dde4b0` (keepalive haiku footer) is pushed to `origin/main`. See HANDOFF.md.
 - The old agy history `data/usage.jsonl` was deleted on 2026-12-12.
+- `haiku.py` (run by a 3h keepalive timer on the host) logs a haiku to `data/haiku.jsonl`; the dashboard footer shows the latest. See README.
 - `tracker.py` also runs every 5 minutes from a user systemd timer (unit files in `systemd/`, gitignored; setup in README.md).

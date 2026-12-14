@@ -1,19 +1,18 @@
 # HANDOFF.md
 
 ## Completed
-- `b3a29d3`: `dashboard.py` no longer invents a 100% point/card after a window's `resets_at` passes with no newer snapshot (chart ends at last real point; card N/A).
-- `5012049`: cards show N/A with "No data since <time>" when the newest snapshot is older than `STALE_AFTER` (20 min).
-- Both deployed to the small-scripts host (`/opt/claude-usage-tracker`, `claude-usage-dashboard` restarted). Its uncommitted `dashboard.py` was identical to `4fea5ae`, so it was discarded before `git pull`.
-- Earlier: per-machine stats and `--host` flag (`4fea5ae`), usage stats panel, transcript activity panel.
-- Verified: `tracker.py` and `dashboard.py --once` exit 0 locally.
+- `6dde4b0`: added `haiku.py` (asks `claude -p --model haiku` for a haiku, appends to `data/haiku.jsonl`, exits 1 on failure). `dashboard.py` shows the latest haiku in a footer (`load_latest_haiku`, `haiku_html`, `HAIKU_CSS`). README documents the keepalive timer.
+- Same feature pushed to `antigravity-usage-tracker` (agy needs a dummy `SSH_CONNECTION` env under systemd, else `agy -p` fails auth).
+- Small-scripts host (`root@192.168.0.42`): added `claude-token-keepalive.timer` and `agy-token-keepalive.timer` (every 3h, system units in `/etc/systemd/system/`, not in the repo). Both run their repo's `haiku.py`. Repos in `/opt/` are owned by uid 1000, so pull with `git -c safe.directory=<path>`.
+- Host token was refreshed by opening Claude there; tracker works again there.
+- Verified: `tracker.py` exit 0, `dashboard.py --once` exit 0, footer renders on both host dashboards.
 
 ## Current State
-- Working tree clean; `main` pushed through `5012049`.
-- Small-scripts host: OAuth token expired, so `tracker.py` exits 1 and no snapshots since 2026-12-14 07:03 UTC. Cards there show N/A until Claude Code is opened once on that host.
-- The stale/N/A card display was not viewed in a browser.
-- A genuine API reading of five_hour 0% with `resets_at: null` (no active window) still shows 100% when fresh; that is intended.
+- Working tree clean; `main` pushed through `6dde4b0` (this handoff commit follows).
+- Unverified: whether the keepalive actually refreshes the OAuth token. Check `expiresAt` in `~/.claude/.credentials.json` on the host once it has under 3h left.
+- `homelab-digest` on the host tries `codex,claude,agy` in order, so it does not reliably touch the Claude token.
 - Port mismatch: `dashboard.py` defaults to 8766; README and CLAUDE.md say 8765.
 
 ## Next Step
-- Refresh the token on the small-scripts host, then check claude.rjenvoogt.nl shows live cards.
-- Resolve the port mismatch in `dashboard.py` / `README.md` / `CLAUDE.md`.
+- Resolve the port mismatch: `dashboard.py` (`DEFAULT_PORT`), `README.md`, `CLAUDE.md`.
+- Confirm the keepalive refreshes the token (see above).
