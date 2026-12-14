@@ -146,20 +146,6 @@ def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
                 entry["_last_reset"] = reset_val
 
     now_dt = datetime.now(timezone.utc)
-    for entry in series_map.values():
-        points = entry["points"]
-        last_reset = entry["_last_reset"]
-        if points and last_reset:
-            try:
-                last_dt = datetime.fromisoformat(points[-1]["t"])
-                reset_dt = datetime.fromisoformat(last_reset.replace("Z", "+00:00"))
-                if last_dt < reset_dt <= now_dt:
-                    pre_reset_dt = reset_dt - timedelta(seconds=1)
-                    if points[-1]["v"] < 100.0 and pre_reset_dt > last_dt:
-                        points.append({"t": pre_reset_dt.isoformat(), "v": points[-1]["v"]})
-                    points.append({"t": reset_dt.isoformat(), "v": 100.0})
-            except ValueError:
-                pass
 
     if snapshots:
         last_groups = snapshot_groups(snapshots[-1])
@@ -172,7 +158,7 @@ def extract_series(snapshots: list[dict]) -> tuple[list[dict], dict[str, dict]]:
                 if reset_time:
                     try:
                         if datetime.fromisoformat(reset_time.replace("Z", "+00:00")) <= now_dt:
-                            pct = 100.0
+                            pct = None  # window ended with no newer snapshot: usage unknown, not 100%
                     except ValueError:
                         pass
                 latest_cards.append(
