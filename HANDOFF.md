@@ -1,20 +1,19 @@
 # HANDOFF.md
 
 ## Completed
-- `ba0ba8e`: Usage Stats panel in `dashboard.py` (peak, average peak per window, windows seen, next reset, daily peaks). Five-hour window starts are dotted white lines; weekly starts are solid white lines. Starts are `resets_at` minus the window length, rounded to the minute.
-- Earlier: transcript importer `transcript_stats.py` and the Claude Code Activity panel (`6be3546`, `574fe2c`).
-- Verified: `tracker.py` exits 0 (the earlier HTTP 429 has cleared); `dashboard.py --once` exits 0.
-- A 5-minute user timer for `tracker.py` is installed and enabled. Unit files are in `systemd/` (gitignored) and `~/.config/systemd/user/`.
-- Docs updated: `README.md`, `DECISIONS.md`, `TASKS.md`, `CLAUDE.md`.
+- `b3a29d3`: `dashboard.py` no longer invents a 100% point/card after a window's `resets_at` passes with no newer snapshot (chart ends at last real point; card N/A).
+- `5012049`: cards show N/A with "No data since <time>" when the newest snapshot is older than `STALE_AFTER` (20 min).
+- Both deployed to the small-scripts host (`/opt/claude-usage-tracker`, `claude-usage-dashboard` restarted). Its uncommitted `dashboard.py` was identical to `4fea5ae`, so it was discarded before `git pull`.
+- Earlier: per-machine stats and `--host` flag (`4fea5ae`), usage stats panel, transcript activity panel.
+- Verified: `tracker.py` and `dashboard.py --once` exit 0 locally.
 
 ## Current State
-- Working tree clean before this handoff commit; `main` pushed through `ba0ba8e`.
-- Not checked in a real browser. Activity panel, Usage Stats panel, and white lines have only had `node --check` and output review.
+- Working tree clean; `main` pushed through `5012049`.
+- Small-scripts host: OAuth token expired, so `tracker.py` exits 1 and no snapshots since 2026-12-14 07:03 UTC. Cards there show N/A until Claude Code is opened once on that host.
+- The stale/N/A card display was not viewed in a browser.
+- A genuine API reading of five_hour 0% with `resets_at: null` (no active window) still shows 100% when fresh; that is intended.
 - Port mismatch: `dashboard.py` defaults to 8766; README and CLAUDE.md say 8765.
-- Not built: per-project per-day breakdown.
-- Peaks come from snapshots only; sparse sampling can understate them.
-- Transcript stats refresh only on tracker poll or `--once`.
 
 ## Next Step
-- Run `python3 dashboard.py --once`, open `dashboard.html` in a browser, and check the white markers and both panels. Fix layout in `dashboard.py` (`ACTIVITY_CSS`, `USAGE_HTML`, `USAGE_JS`).
-- Files: `dashboard.py`, `README.md`, `TASKS.md`.
+- Refresh the token on the small-scripts host, then check claude.rjenvoogt.nl shows live cards.
+- Resolve the port mismatch in `dashboard.py` / `README.md` / `CLAUDE.md`.
